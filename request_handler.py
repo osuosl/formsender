@@ -29,6 +29,7 @@ import captcha
 import time
 import json
 import textwrap
+import rt.common
 import rt.rest2
 
 # Redeemed ALTCHA challenges kept in memory per worker process
@@ -775,7 +776,7 @@ def send_to_address(message):
 
 def extract_attachments(request):
     """
-    Turn any uploaded files in the request into rt.rest2.Attachment objects so
+    Turn any uploaded files in the request into rt.common.Attachment objects so
     they can be attached to the RT ticket. Files only arrive when the form is
     submitted as multipart/form-data; empty file inputs are skipped.
     """
@@ -787,8 +788,8 @@ def extract_attachments(request):
         if not content:
             continue
         file_type = file_storage.mimetype or 'application/octet-stream'
-        attachments.append(rt.rest2.Attachment(file_storage.filename,
-                                               file_type, content))
+        attachments.append(rt.common.Attachment(file_storage.filename,
+                                                file_type, content))
     return attachments
 
 
@@ -835,7 +836,7 @@ def send_ticket(msg, subject, send_to_queue='General',
                    custom_fields)
         return
     # Creates connection to REST
-    tracker = rt.rest2.Rt(conf.URL, token=conf.RT_TOKEN,
+    tracker = rt.rest2.Rt(url=conf.URL, token=conf.RT_TOKEN,
                           http_timeout=getattr(conf, 'RT_TIMEOUT', 20))
     ticket_args = {
         'queue': send_to_queue,
@@ -850,7 +851,7 @@ def send_ticket(msg, subject, send_to_queue='General',
     if custom_fields:
         ticket_args['CustomFields'] = custom_fields
     # Create ticket and send to RT
-    tracker.create_ticket(**ticket_args)
+    tracker.tickets.create(**ticket_args)
 
 
 def log_ticket(msg, subject, send_to_queue, mail_from, attachments,

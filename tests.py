@@ -11,12 +11,16 @@ from werkzeug.wrappers import Request
 from werkzeug.test import EnvironBuilder, Client
 from werkzeug.datastructures import MultiDict
 from mock import Mock, patch
+import httpx2
 import conf
 import time
 import request_handler as handler
 import captcha
 import altcha
 import rt
+
+# Several tests replace rt.rest2.Rt with a Mock and leave it there
+REAL_RT = rt.rest2.Rt
 
 
 def setUpModule():
@@ -108,12 +112,12 @@ class TestFormsender(unittest.TestCase):
             # Call send_ticket and assert ticket creation returns new ticket ID
             handler.create_app()
             handler.send_ticket(msg, msg_subj)
-            mock_rt.assert_called_with(conf.URL, token=conf.RT_TOKEN,
+            mock_rt.assert_called_with(url=conf.URL, token=conf.RT_TOKEN,
                                        http_timeout=20)
-            instance.create_ticket.assert_called_with(queue='General',
-                                                      subject=msg_subj,
-                                                      Requestor='noreply@osuosl.org',
-                                                      content=msg)
+            instance.tickets.create.assert_called_with(queue='General',
+                                                       subject=msg_subj,
+                                                       Requestor='noreply@osuosl.org',
+                                                       content=msg)
 
     def test_send_ticket_rt_timeout(self):
         """
@@ -122,14 +126,14 @@ class TestFormsender(unittest.TestCase):
         with patch('rt.rest2.Rt') as mock_rt, \
                 patch.object(conf, 'RT_TIMEOUT', 30, create=True):
             handler.send_ticket('the body', 'subj')
-        mock_rt.assert_called_with(conf.URL, token=conf.RT_TOKEN,
+        mock_rt.assert_called_with(url=conf.URL, token=conf.RT_TOKEN,
                                    http_timeout=30)
 
     def test_extract_attachments(self):
         """
         Tests extract_attachments
 
-        An uploaded file becomes an rt.rest2.Attachment carrying the original
+        An uploaded file becomes an rt.common.Attachment carrying the original
         filename, content type, and bytes; empty file inputs are ignored.
         """
         builder = EnvironBuilder(method='POST',
@@ -150,16 +154,16 @@ class TestFormsender(unittest.TestCase):
 
     def test_send_ticket_with_attachments(self):
         """
-        Tests send_ticket passes attachments through to create_ticket only when
+        Tests send_ticket passes attachments through to tickets.create only when
         files are present.
         """
-        attachment = rt.rest2.Attachment('proposal.pdf', 'application/pdf',
-                                         b'proposal bytes')
+        attachment = rt.common.Attachment('proposal.pdf', 'application/pdf',
+                                          b'proposal bytes')
         with patch('rt.rest2.Rt') as mock_rt:
             instance = mock_rt.return_value
             handler.send_ticket('body', 'subj', 'General',
                                 'noreply@osuosl.org', [attachment])
-            instance.create_ticket.assert_called_with(
+            instance.tickets.create.assert_called_with(
                 queue='General', subject='subj', content='body',
                 Requestor='noreply@osuosl.org', attachments=[attachment])
 
@@ -167,8 +171,8 @@ class TestFormsender(unittest.TestCase):
         """
         With DRY_RUN set, send_ticket logs the ticket and never contacts RT
         """
-        attachment = rt.rest2.Attachment('proposal.pdf', 'application/pdf',
-                                         b'proposal bytes')
+        attachment = rt.common.Attachment('proposal.pdf', 'application/pdf',
+                                          b'proposal bytes')
         with patch.object(conf, 'DRY_RUN', True, create=True), \
                 patch('rt.rest2.Rt') as mock_rt, \
                 self.assertLogs('formsender', level='INFO') as logs:
@@ -1192,7 +1196,7 @@ class TestFormsender(unittest.TestCase):
         env = builder.get_environ()
 
         # Mock create_ticket function so it doesn't send an actual ticket
-        rt.rest2.Rt.create_ticket = Mock('rt.rest2.Rt.create_ticket')
+        rt.rest2.Rt = Mock('rt.rest2.Rt')
         mock_validate_email.return_value = True
         mock_recaptcha.return_value = (True, 'test')
 
@@ -1258,10 +1262,10 @@ class TestFormsender(unittest.TestCase):
 
             # Call send_ticket and assert ticket creation returns new ticket ID
             handler.send_ticket(msg, msg_subj)
-            instance.create_ticket.assert_called_with(queue='General',
-                                                      subject=msg_subj,
-                                                      Requestor='noreply@osuosl.org',
-                                                      content=msg)
+            instance.tickets.create.assert_called_with(queue='General',
+                                                       subject=msg_subj,
+                                                       Requestor='noreply@osuosl.org',
+                                                       content=msg)
 
     def test_server_status_view_responds_OK_on_GET(self):
         """
@@ -1426,7 +1430,7 @@ class TestFormsender(unittest.TestCase):
             resp = app.handle_no_error(req)
 
         self.assertEqual(resp.status_code, 302)
-        _, kwargs = instance.create_ticket.call_args
+        _, kwargs = instance.tickets.create.call_args
         self.assertEqual(kwargs['queue'], 'SomeQueue')
         self.assertEqual(kwargs['CustomFields'], {'CompanyName': 'OPF'})
         self.assertEqual(len(kwargs['attachments']), 1)
@@ -1492,6 +1496,71 @@ class TestFormsender(unittest.TestCase):
             self.assertFalse(controller.is_duplicate('whatever'))
             self.assertFalse(controller.is_duplicate('whatever'))
         self.assertEqual(controller.hash_list, [])
+
+
+class TestRtClient(unittest.TestCase):
+    """
+    Runs ticket creation through the installed rt library, with only the HTTP
+    transport faked, so a change in the library's API fails here
+    """
+    def setUp(self):
+        self.requests = []
+        real_client = httpx2.Client
+
+        def respond(request):
+            request.read()
+            self.requests.append(request)
+            return httpx2.Response(201, json={'id': '7'})
+
+        def client(*args, **kwargs):
+            return real_client(*args, transport=httpx2.MockTransport(respond),
+                               **kwargs)
+
+        for patcher in (patch('rt.rest2.Rt', REAL_RT),
+                        patch('httpx2.Client', client),
+                        patch.object(conf, 'DRY_RUN', False, create=True),
+                        patch.object(conf, 'URL',
+                                     'https://rt.example/REST/2.0/'),
+                        patch.object(conf, 'RT_TOKEN', 'rt-token')):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def sent(self):
+        """The one request made to RT, after checking where it went"""
+        self.assertEqual(len(self.requests), 1)
+        request = self.requests[0]
+        self.assertEqual(request.method, 'POST')
+        self.assertEqual(str(request.url), 'https://rt.example/REST/2.0/ticket')
+        self.assertEqual(request.headers['Authorization'], 'token rt-token')
+        return request
+
+    def test_send_ticket(self):
+        handler.send_ticket('the body', 'subj', 'General', 'jane@example.org')
+        self.assertEqual(json.loads(self.sent().content),
+                         {'Queue': 'General', 'Subject': 'subj',
+                          'Content': 'the body', 'ContentType': 'text/plain',
+                          'Requestor': 'jane@example.org'})
+
+    def test_attachment_and_custom_fields(self):
+        builder = EnvironBuilder(method='POST', data={
+            'name': 'Valid Guy',
+            'email': 'example@osuosl.org',
+            'redirect': 'http://www.example.com',
+            'send_to': 'SomeQueue',
+            'custom_fields': 'CompanyName:companyname',
+            'companyname': 'OPF',
+            'attachment': (BytesIO(b'file data'), 'doc.txt', 'text/plain'),
+        })
+        app = handler.create_app()
+
+        app.handle_no_error(Request(builder.get_environ()))
+
+        request = self.sent()
+        self.assertIn('multipart/form-data', request.headers['Content-Type'])
+        for part in (b'"Queue": "SomeQueue"',
+                     b'"CustomFields": {"CompanyName": "OPF"}',
+                     b'name="Attachments"; filename="doc.txt"', b'file data'):
+            self.assertIn(part, request.content)
 
 
 class TestCaptcha(unittest.TestCase):
