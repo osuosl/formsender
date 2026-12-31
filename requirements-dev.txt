@@ -16,7 +16,7 @@ mccabe==0.7.0
 mock==5.2.0
 pycodestyle==2.15.0
 pyflakes==4.1.0
-Pygments==2.21.0
+Pygments==2.21.1
 roman-numerals-py==4.1.0
 snowballstemmer==3.2.1
 soupsieve==4.1.6
